@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+import os
+import sys
+import subprocess
+import argparse
+import shutil
+import stat
+
+# --- Configuration Constants ---
+PROJECT_ROOT = "/mnt/flash/fail2ban"
+SOURCE_DIR = os.path.join(PROJECT_ROOT, "source")
+ETC_FAIL2BAN = "/etc/fail2ban"
+SCRIPTS_DIR = os.path.join(PROJECT_ROOT, "scripts")
+ACTION_SCRIPT = os.path.join(SCRIPTS_DIR, "eos_ban_manager.py")
+
+DOWNLOAD_URL = "https://github.com/fail2ban/fail2ban/archive/master.zip"
+
+# --- Content: Configuration Files ---
+JAIL_LOCAL_TEMPLATE = """
+[DEFAULT]
+bantime = {bantime}
+findtime = {findtime}
+maxretry = {maxretry}
+
+[sshd]
+enabled = true
+port    = ssh
+logpath = /var/log/secure
+banaction = arista-acl
+"""
+
+# Includes both the Hardware ACL helper and the standard Syslog logger
+ARISTA_ACL_CONF = f"""
+[Definition]
+actionban = {ACTION_SCRIPT} ban <ip>
+            /usr/bin/logger -t Fail2Ban -p local4.notice "Banned IP <ip> (Hardware ACL)"
+
+actionunban = {ACTION_SCRIPT} unban <ip>
+              /usr/bin/logger -t Fail2Ban -p local4.notice "Unbanned IP <ip> (Hardware ACL)"
+
+[Init]
+aclname = SSH-BlockList
+"""
+
+# --- Content: The Helper Script (eos_ban_manager.py) ---
+# Embedded here to ensure a single-file deployment
+EOS_BAN_MANAGER_CONTENT = r"""#!/usr/bin/env python3
+import sys
+import pyeapi
+import argparse
+
+# --- Configuration ---
+ACL_NAME = "SSH-BlockList"
+
+def get_connection():
+    return pyeapi.connect_to("localhost")
+
+def ban_ip(ip):
+    node = get_connection()
+    cmds = [
+        f"ip access-list {ACL_NAME}",
+        f"deny ip host {ip} any"
+    ]
+    try:
+        node.enable(cmds)
+        print(f"Banned IP: {ip}")
+    except Exception as e:
+        sys.stderr.write(f"Error banning {ip}: {e}\n")
+        sys.exit(1)
+
+def unban_ip(ip):
+    node = get_connection()
+    cmds = [
+        f"ip access-list {ACL_NAME}",
+        f"no deny ip host {ip} any"
+    ]
+    try:
+        node.enable(cmds)
+        print(f"Unbanned IP: {ip}")
+    except Exception as e:
+        sys.stderr.write(f"Error unbanning {ip}: {e}\n")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["ban", "unban"])
+    parser.add_argument("ip")
+    args = parser.parse_args()
+
+    if args.action == "ban":
+        ban_ip(args.ip)
+    elif args.action == "unban":
+        unban_ip(args.ip)
+"""
+
+def parse_arguments():
+    parser = argparse.ArgumentParser(description="Arista EOS Fail2Ban Wrapper")
+    parser.add_argument("--bantime", default="1h", help="Duration of ban (e.g. 1h, 10m)")
+    parser.add_argument("--findtime", default="10m", help="Window to count failures (e.g. 10m)")
+    parser.add_argument("--maxretry", default="5", help="Number of failures before ban")
+    return parser.parse_args()
+
+def ensure_directories():
+    """Ensures base directory structure exists."""
+    for d in [PROJECT_ROOT, SOURCE_DIR, SCRIPTS_DIR]:
+        if not os.path.exists(d):
+            os.makedirs(d)
+
+def ensure_helper_script():
+    """Creates the eos_ban_manager.py script if it doesn't exist."""
+    if not os.path.exists(ACTION_SCRIPT):
+        print(f"Creating helper script at {ACTION_SCRIPT}...")
+        with open(ACTION_SCRIPT, "w") as f:
+            f.write(EOS_BAN_MANAGER_CONTENT)
+    
+    # Ensure it is executable
+    st = os.stat(ACTION_SCRIPT)
+    os.chmod(ACTION_SCRIPT, st.st_mode | stat.S_IEXEC)
+
+def ensure_source():
+    """Checks if source exists; downloads and sets it up if missing."""
+    # Check if setup.py exists inside the source dir to confirm validity
+    if os.path.exists(os.path.join(SOURCE_DIR, "setup.py")):
+        return
+
+    print(f"Source not valid at {SOURCE_DIR}. Downloading...")
+    
+    zip_path = os.path.join(PROJECT_ROOT, "master.zip")
+    
+    try:
+        # 1. Download
+        subprocess.check_call(["curl", "-L", "-o", zip_path, DOWNLOAD_URL], stdout=subprocess.DEVNULL)
+        
+        # 2. Unzip
+        subprocess.check_call(["unzip", "-q", "-o", zip_path, "-d", PROJECT_ROOT], stdout=subprocess.DEVNULL)
+        
+        # 3. Rename 'fail2ban-master' to 'source'
+        extracted_dir = os.path.join(PROJECT_ROOT, "fail2ban-master")
+        
+        # Remove empty or corrupt source dir if it exists
+        if os.path.exists(SOURCE_DIR):
+             shutil.rmtree(SOURCE_DIR)
+             
+        os.rename(extracted_dir, SOURCE_DIR)
+        print("Download and extraction complete.")
+        
+    except Exception as e:
+        print(f"Error downloading source: {e}")
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+        sys.exit(1)
+    finally:
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+
+def install_fail2ban():
+    """Installs Fail2Ban from source if not present in system."""
+    if os.path.exists("/usr/local/bin/fail2ban-server"):
+        return
+
+    print("Installing Fail2Ban to system...")
+    os.chdir(SOURCE_DIR)
+    # Redirect output unless it fails
+    subprocess.check_call([sys.executable, "setup.py", "install"], stdout=subprocess.DEVNULL)
+
+def generate_config(args):
+    """Generates /etc/fail2ban config files based on CLI args."""
+    print(f"Generating config: bantime={args.bantime}, maxretry={args.maxretry}")
+    
+    if not os.path.exists(ETC_FAIL2BAN):
+        os.makedirs(ETC_FAIL2BAN)
+    
+    # Generate jail.local
+    jail_content = JAIL_LOCAL_TEMPLATE.format(
+        bantime=args.bantime,
+        findtime=args.findtime,
+        maxretry=args.maxretry
+    )
+    with open(os.path.join(ETC_FAIL2BAN, "jail.local"), "w") as f:
+        f.write(jail_content)
+
+    # Generate action config
+    action_dir = os.path.join(ETC_FAIL2BAN, "action.d")
+    if not os.path.exists(action_dir):
+        os.makedirs(action_dir)
+        
+    with open(os.path.join(action_dir, "arista-acl.conf"), "w") as f:
+        f.write(ARISTA_ACL_CONF)
+
+def start_server():
+    """Executes fail2ban-server in foreground."""
+    sock_file = "/var/run/fail2ban/fail2ban.sock"
+    if os.path.exists(sock_file):
+        os.remove(sock_file)
+
+    print("Starting fail2ban-server...")
+    cmd = ["/usr/local/bin/fail2ban-server", "-f", "-x", "start"]
+    os.execv(cmd[0], cmd)
+
+if __name__ == "__main__":
+    try:
+        args = parse_arguments()
+        ensure_directories()
+        ensure_helper_script()
+        ensure_source()
+        install_fail2ban()
+        generate_config(args)
+        start_server()
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except Exception as e:
+        print(f"Daemon Error: {e}")
+        sys.exit(1)
