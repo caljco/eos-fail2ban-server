@@ -1,6 +1,6 @@
-# Implementation of Fail2Ban on Arista EOS
+# Fail2Ban on Arista EOS
 
-A robust, "semi-native" implementation of [Fail2Ban](https://github.com/fail2ban/fail2ban) for Arista EOS switches.
+A robust, "semi-native" implementation of [Fail2Ban](https://github.com/fail2ban/fail2ban) for Arista EOS.
 
 This solution monitors SSH login attempts and automatically blocks offending IP addresses using **Hardware Access Control Lists (ACLs)** rather than standard Linux `iptables`. This ensures that malicious traffic is dropped by the switch ASIC, protecting the control plane CPU from exhaustion.
 
@@ -17,10 +17,10 @@ This solution monitors SSH login attempts and automatically blocks offending IP 
 
 ## 📋 Prerequisites
 
-* Arista EOS (based on RHEL/AlmaLinux 9).
-* Internet access from the switch (for the initial download of Fail2Ban source).
-    * *Note: If offline, you can manually upload the `master.zip` from the Fail2Ban repo to `/mnt/flash/fail2ban/`.*
-* `root` or administrative access to the EOS CLI.
+* Arista EOS 4.32.0F or newer (based on RHEL/AlmaLinux 9)
+* Internet access from EOS (for the initial download of Fail2Ban source)
+    * *Note: If offline, manually upload the `master.zip` from the Fail2Ban repo to `/mnt/flash/fail2ban/`*
+* `root` access or `network-admin` role in the EOS CLI.
 
 ---
 
